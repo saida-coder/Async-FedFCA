@@ -1,0 +1,123 @@
+name: Async-FedFCA actual infrastructure benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/benchmark.yml'
+permissions:
+  contents: read
+concurrency:
+  group: async-fedfca-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  docker:
+    name: Docker Compose + Prometheus + cAdvisor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract benchmark source archive
+        run: |
+          unzip -oq Async_FedFCA_Source.zip
+          test -f ci/preflight.sh
+          test -f async_fedfca_e01_e20/benchmark_pair.py
+          sha256sum Async_FedFCA_Source.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install result verification dependencies
+        run: python -m pip install pandas==2.2.3
+      - name: Verify real Docker daemon and cgroups
+        run: bash ci/preflight.sh docker
+      - name: Execute matched benchmark in containers
+        run: bash ci/docker_monitor.sh
+      - name: Archive measurements and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-prometheus-cadvisor-${{ github.run_id }}
+          path: |
+            artifacts/docker/
+            async_fedfca_e01_e20/docker_results/
+          if-no-files-found: warn
+          retention-days: 30
+  mininet:
+    name: Mininet + actual Linux NetEm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract benchmark source archive
+        run: |
+          unzip -oq Async_FedFCA_Source.zip
+          test -f ci/preflight.sh
+          test -f async_fedfca_e01_e20/benchmark_pair.py
+          sha256sum Async_FedFCA_Source.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install OVS, Mininet, traffic control and Python packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mininet openvswitch-switch iproute2
+          sudo systemctl start openvswitch-switch
+          sudo modprobe sch_netem || true
+          python -m pip install -r async_fedfca_e01_e20/requirements.txt mininet==2.3.0.dev6
+      - name: Verify real root networking and NetEm
+        run: bash ci/preflight.sh mininet
+      - name: Execute kernel baseline, delay and loss campaigns
+        run: bash ci/mininet_run.sh
+      - name: Archive measurements and actual qdisc proofs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mininet-netem-${{ github.run_id }}
+          path: artifacts/mininet/
+          if-no-files-found: warn
+          retention-days: 30
+  kafka:
+    name: Real Kafka KRaft benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract benchmark source archive
+        run: |
+          unzip -oq Async_FedFCA_Source.zip
+          test -f ci/preflight.sh
+          test -f async_fedfca_e01_e20/benchmark_pair.py
+          sha256sum Async_FedFCA_Source.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify Java and Maven
+        run: bash ci/preflight.sh kafka
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install -r async_fedfca_e01_e20/requirements.txt
+          cd infra_execution
+          python -m pip install --target python confluent-kafka==2.8.2
+          mvn -B -f broker/pom.xml dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory="$PWD/jars"
+      - name: Execute 180 real Kafka trials
+        run: |
+          cd infra_execution
+          bash run_kafka_native.sh
+          python ../ci/verify_results.py kafka results/kafka_full
+          python plot_infra.py --kafka-only
+      - name: Archive Kafka measurements, figures and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafka-${{ github.run_id }}
+          path: |
+            artifacts/kafka/
+            infra_execution/logs/
+            infra_execution/results/
+            infra_execution/deliver/
+          if-no-files-found: warn
+          retention-days: 30
