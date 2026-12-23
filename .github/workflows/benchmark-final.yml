@@ -1,0 +1,39 @@
+name: Async-FedFCA final benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      ablation:
+        type: choice
+        options: [smoke, pilot, full]
+        default: smoke
+permissions:
+  contents: read
+jobs:
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract benchmark source
+        run: |
+          unzip -t Async_FedFCA_Final.zip
+          unzip -oq Async_FedFCA_Final.zip -x ".github/*"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r async_fedfca_e01_e20/requirements.txt
+      - run: bash ci/preflight.sh docker
+      - run: bash ci/docker_monitor.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docker-e01-e20
+          path: |
+            artifacts/docker/
+            async_fedfca_e01_e20/docker_results/
+  netem:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract benchmark source
