@@ -1,0 +1,212 @@
+name: Async-FedFCA V2 NetEm permission fix
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/benchmark-v2-netem-fix.yml']
+permissions:
+  contents: read
+concurrency:
+  group: async-fedfca-v2-netem-fix-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  netem:
+    name: V2 Mininet kernel smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract source and V2
+        run: |
+          unzip -oq Async_FedFCA_Source.zip
+          sha256sum Async_FedFCA_Source.zip
+          cat > async_fedfca_e01_e20/benchmark_v2.py <<'PY_BENCH'
+          """Matched 2x2 aggregation ablation using the V1 provider and reconstruction.
+          Run from extracted async_fedfca_e01_e20, with this file in that directory.
+          No results are synthesized. Application delays are not kernel NetEm.
+          """
+          import argparse, csv, hashlib, itertools, json, math, os, platform, random, sys, time
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import numpy as np
+          from paired_common import (choose_rows, SRC, M, K, make_parts, sanitize,
+                                     raw_oracle, pred, score, encoded, async_accept, closed)
+          from benchmark_pair import begin_native, ready, stage, request
+          from benchmark_section8 import rulelist
+          import resource_probe as probe
+
+          METHODS = [(False,False),(False,True),(True,False),(True,True)]
+          def method_name(a,i): return ('async' if a else 'sync')+'_'+('incremental' if i else 'rebuild')
+          def hash_msg(m): return hashlib.sha256(encoded(m)).hexdigest()
+          def write_csv(path, rows):
+              if not rows: raise ValueError('empty results')
+              with path.open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+          def delay_for(p,seed,profile):
+              if profile=='normal': return 0
+              if profile=='stragglers': return 100 if (p+seed)%5==0 else 0
+              if profile=='heterogeneous': return [0,5,25,100][(p+seed)%4]
+              if profile=='dropout': return 50 if (p+seed)%5==0 else 0
+              raise ValueError(profile)
+          def get(w,case,p,seed,profile):
+              r,b=request(w,'/contribute',dict(case=case,providers=[p],delay_ms=delay_for(p,seed,profile),fail_once=False,attempt=0))
+              m=r['contributions'][0]
+              assert m['provider']==p and len(r['contributions'])==1
+              return m,b,r['provider_compute_ms']
+          def run_case(workers, rows, labels, ds, p, dist, seed, profile, mode):
+              parts=make_parts(len(rows),labels,p,dist,seed,ds)
+              assert min(map(len,parts))>0
+              assert sorted(np.concatenate(parts).tolist())==list(range(len(rows)))
+              rng=np.random.default_rng(seed)
+              order=list(map(int,rng.permutation(p)))
+              if profile=='dropout': order=[i for i in order if (i+seed)%10!=0]
+              groups=[list(map(int,g)) for g in np.array_split(order,min(8,len(order)))]
+              ids=np.concatenate([parts[i] for i in order]); n=len(ids)
+              sanitized=np.concatenate([sanitize(rows[parts[i]],seed,i) for i in order])
+              truth=raw_oracle(sanitized); raw=raw_oracle(rows[ids]); final=pred(truth,n)
+              raw_items=pred(raw,n); raw_rules=rulelist(raw,.6,.1)
+              case=f'{ds}-{p}-{dist}-{seed}-{profile}'
+              stage(workers,parts,rows,case,seed)
+              methods=list(METHODS); random.Random(seed+p).shuffle(methods)
+              cases=[]; events=[]; expected_hashes=None
+              for asynchronous,incremental in methods:
+                  name=method_name(asynchronous,incremental)
+                  for w in workers: request(w,'/reset')
+                  cpu0=probe.reset(); state=np.zeros(K,dtype=np.int64)
+                  received={}; hashes={}; pub_count=0; latencies=[]; cps=[]; validation=[]; body=0; payload=0; worker_compute=0.
+                  coord_ns=0; target_counts=set(np.cumsum([len(g) for g in groups]).tolist())
+                  start=time.perf_counter_ns()
+                  # Single actual worker process per lane, identical per-worker request order.
+                  # Sync waits at fixed provider groups. Async enqueues all contributions.
+                  pools=[ThreadPoolExecutor(max_workers=1) for w in workers]
+                  try:
+                      for batch in ([order] if asynchronous else groups):
+                          futures=[pools[i%len(workers)].submit(get,workers[i%len(workers)],case,i,seed,profile) for i in batch]
+                          for f in as_completed(futures):
+                              m,b,wm=f.result(); t=time.perf_counter_ns(); i=m['provider']
+                              assert i not in received
+                              received[i]=m; hashes[i]=hash_msg(m); body+=b; payload+=len(encoded(m)); worker_compute+=wm
+                              if incremental: async_accept(state,m)
+                              coord_ns+=time.perf_counter_ns()-t
+                              if len(received) in target_counts:
+                                  t=time.perf_counter_ns()
+                                  if not incremental:
+                                      state=np.zeros(K,dtype=np.int64)
+                                      for v in received.values(): async_accept(state,v)
+                                  current=pred(state,int(state[0])); intents=set(map(int,np.flatnonzero(closed(state))))
+                                  coord_ns+=time.perf_counter_ns()-t
+                                  elapsed=(time.perf_counter_ns()-start)/1e6
+                                  validation.append((tuple(received), state.copy()))
+                                  pub_count+=1
+                                  cps.append(elapsed)
+                                  latencies.append(elapsed)
+                                  pr,re,f1=score(current,final)
+                                  events.append(dict(case=case,dataset=ds,providers=p,partition=dist,seed=seed,profile=profile,method=name,checkpoint=pub_count,elapsed_ms=elapsed,received_providers=len(received),received_objects=int(state[0]),object_coverage=int(state[0])/len(rows),coverage_active=int(state[0])/n,f1_vs_final_sanitized=f1,closed_intents=len(intents),exact_prefix=1))
+                  finally:
+                      for pool in pools:pool.shutdown()
+                  total=(time.perf_counter_ns()-start)/1e6
+                  resources=probe.read(cpu0); workers_r=[request(w,'/resources')[0] for w in workers]
+                  for seen, snapshot in validation:
+                      oracle=raw_oracle(np.concatenate([sanitize(rows[parts[j]],seed,j) for j in seen]))
+                      assert np.array_equal(snapshot,oracle)
+                  assert set(received)==set(order) and np.array_equal(state,truth)
+                  assert pub_count==len(groups)
+                  if expected_hashes is None: expected_hashes=hashes
+                  else: assert hashes==expected_hashes
+                  pr,re,f1=score(pred(state,n),raw_items)
+                  rule_p,rule_r,rule_f=score(set(rulelist(state,.6,.1)),set(raw_rules))
+                  err=(state[1:]-raw[1:])/n
+                  cases.append(dict(case=case,dataset=ds,n_total=len(rows),n_active=n,providers=p,active_providers=len(order),partition=dist,seed=seed,profile=profile,method=name,execution_mode=mode,worker_processes=len(workers),attributes=M,privacy_scope='deterministic_bit_RR_no_end_to_end_DP_claim',runtime_ms=total,first_publication_ms=cps[0],p95_publication_elapsed_ms=float(np.percentile(cps,95)),coordinator_work_ms=coord_ns/1e6,process_cpu_ms=resources['cpu_ms']+sum(r['cpu_ms'] for r in workers_r),coordinator_peak_rss_mib=resources['peak_rss_mib'],sum_worker_peak_rss_mib=sum(r['peak_rss_mib'] for r in workers_r),http_success_body_bytes=body,concept_payload_bytes=payload,provider_compute_ms=worker_compute,updates_per_sec=len(order)/(total/1000),precision=pr,recall=re,f1=f1,mae=float(np.mean(abs(err))),mse=float(np.mean(err**2)),rmse=math.sqrt(float(np.mean(err**2))),rule_precision=rule_p,rule_recall=rule_r,rule_f1=rule_f,full_sanitized_support_exact=1,payload_sha256=hashlib.sha256(encoded(sorted(hashes.items()))).hexdigest()))
+              return cases,events
+
+          def main():
+              ap=argparse.ArgumentParser(); ap.add_argument('--out',required=True); ap.add_argument('--workers',help='Comma-separated external HTTP workers'); ap.add_argument('--dataset',choices=['chess','mushroom','synthetic100k']); ap.add_argument('--campaign',choices=['smoke','pilot','full'],default='smoke'); a=ap.parse_args()
+              out=Path(a.out);out.mkdir(parents=True,exist_ok=False)
+              data,meta=choose_rows(SRC/'source')
+              rng=np.random.default_rng(2026)
+              large=((rng.random((100000,M))<.35)@(1<<np.arange(M))).astype(np.int64)
+              data['synthetic100k']=(large,large&1)
+              meta.append(dict(dataset='synthetic100k',objects=len(large),projected_features=M,source='explicit synthetic Bernoulli(.35), seed 2026',sha256=hashlib.sha256(large.tobytes()).hexdigest()))
+              if a.campaign=='smoke': configs=[('mushroom',50,'IID',42,'normal'),('mushroom',50,'Non-IID',42,'stragglers')]
+              elif a.campaign=='pilot': configs=list(itertools.product(['chess','mushroom','synthetic100k'],[50,250],['IID','Non-IID'],[42,43,44],['normal','stragglers','heterogeneous','dropout']))
+              else: configs=list(itertools.product(['chess','mushroom','synthetic100k'],[50,100,150,200,250,500,1000],['IID','Non-IID'],range(42,52),['normal','stragglers','heterogeneous','dropout']))
+              if a.dataset: configs=[c for c in configs if c[0]==a.dataset]
+              if not configs: raise ValueError('empty campaign')
+              (out/'environment.json').write_text(json.dumps(dict(campaign=a.campaign,planned_cases=len(configs)*4,python=sys.version,platform=platform.platform(),cpu_count=os.cpu_count(),numpy=np.__version__,commit=os.getenv('GITHUB_SHA'),network=('external TCP workers' if a.workers else 'real TCP loopback')+'; deterministic application-layer delay; dropout excludes prescribed providers',worker_processes=4,attributes=M),indent=2))
+              (out/'datasets.json').write_text(json.dumps(meta,indent=2))
+              cases=[]; events=[]; workers,procs=(a.workers.split(','),[]) if a.workers else begin_native(); mode='external-tcp' if a.workers else 'native-tcp'
+              try:
+                  ready(workers)
+                  for j,(ds,p,d,s,prof) in enumerate(configs,1):
+                      c,e=run_case(workers,*data[ds],ds,p,d,s,prof,mode)
+                      cases+=c;events+=e
+                      write_csv(out/'cases.csv',cases);write_csv(out/'publications.csv',events)
+                      print(f'{j}/{len(configs)} {ds} P={p} {d} seed={s} {prof}: matched hashes and exact support',flush=True)
+              finally:
+                  for proc in procs:proc.terminate()
+                  for proc in procs:proc.join(10)
+              assert len(cases)==len(configs)*4 and len(events)==len(configs)*4*8
+              assert all(c['full_sanitized_support_exact']==1 for c in cases)
+              (out/'COMPLETE.json').write_text(json.dumps(dict(cases=len(cases),events=len(events),status='PASS'),indent=2))
+          if __name__=='__main__': main()
+          PY_BENCH
+          cat > async_fedfca_e01_e20/summarize_v2.py <<'PY_SUMMARY'
+          import sys,json
+          from pathlib import Path
+          import pandas as pd
+          root=Path(sys.argv[1]); c=pd.read_csv(root/'cases.csv'); p=pd.read_csv(root/'publications.csv')
+          assert json.loads((root/'COMPLETE.json').read_text())['cases']==len(c)
+          assert not c.duplicated(['case','method']).any()
+          assert c.groupby('case').method.nunique().eq(4).all()
+          assert c.groupby('case').payload_sha256.nunique().eq(1).all()
+          assert c.full_sanitized_support_exact.eq(1).all() and p.exact_prefix.eq(1).all()
+          assert c.groupby('case').f1.nunique().eq(1).all()
+          for m in ['runtime_ms','first_publication_ms','coordinator_work_ms','process_cpu_ms','updates_per_sec','mae','mse','rmse']:
+              assert c[m].notna().all() and c[m].ge(0).all()
+          keys=['dataset','partition','providers','profile','seed']
+          x=c.pivot(index=keys,columns='method',values='runtime_ms')
+          r=pd.DataFrame({'async_at_rebuild_speedup':x.sync_rebuild/x.async_rebuild,'async_at_incremental_speedup':x.sync_incremental/x.async_incremental,'incremental_at_sync_speedup':x.sync_rebuild/x.sync_incremental,'incremental_at_async_speedup':x.async_rebuild/x.async_incremental,'joint_speedup':x.sync_rebuild/x.async_incremental})
+          r.to_csv(root/'paired_effects.csv')
+          r.groupby(level=keys[:-1]).agg(['mean','std','count']).to_csv(root/'paired_summary.csv')
+          c.groupby(keys[:-1]+['method']).agg({'runtime_ms':['mean','std','count'],'first_publication_ms':['mean','std'],'process_cpu_ms':'mean','coordinator_peak_rss_mib':'mean','http_success_body_bytes':'mean','updates_per_sec':'mean','f1':'mean','mae':'mean','mse':'mean','rmse':'mean','rule_f1':'mean'}).to_csv(root/'metric_summary.csv')
+          print(f'PASS {len(c)} measured trials; {len(r)} matched configurations')
+          PY_SUMMARY
+      - name: Install real network emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mininet openvswitch-switch iproute2
+          sudo systemctl start openvswitch-switch
+          sudo modprobe sch_netem || true
+          python -m pip install -r async_fedfca_e01_e20/requirements.txt mininet==2.3.0.dev6
+          bash ci/preflight.sh mininet
+      - name: Adapt V1 Mininet launcher without changing the original file
+        run: |
+          cd async_fedfca_e01_e20
+          python - <<'PY_ADAPT'
+          from pathlib import Path
+          s=Path('mininet_matched.py').read_text()
+          old="'--mode','mininet','--workers',"
+          assert old in s
+          s=s.replace("'benchmark_pair.py'","'benchmark_v2.py'").replace(old,"'--workers',")
+          old="'--network','--kernel-network-only','--max-rows',str(a.max_rows),'--out',str(out)"
+          assert old in s
+          s=s.replace(old,"'--campaign','smoke','--out',str(out/'measurements')")
+          Path('mininet_v2.py').write_text(s)
+          PY_ADAPT
+          mkdir -p ../v2-netem
+          for profile in baseline delay loss; do
+            sudo "$(command -v python)" mininet_v2.py --profile "$profile" --out "../v2-netem/$profile"
+            sudo chown -R "$(id -u):$(id -g)" "../v2-netem/$profile"
+            python summarize_v2.py "../v2-netem/$profile/measurements"
+          done
+      - name: Archive real qdisc proof and measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-netem-fixed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: v2-netem/
+          if-no-files-found: error
+          retention-days: 30
