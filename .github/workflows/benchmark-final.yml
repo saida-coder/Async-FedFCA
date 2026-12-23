@@ -1,7 +1,3 @@
-name: Async-FedFCA final benchmark
-on:
-  workflow_dispatch:
-    inputs:
       ablation:
         type: choice
         options: [smoke, pilot, full]
@@ -37,3 +33,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Extract benchmark source
+        run: |
+          unzip -t Async_FedFCA_Final.zip
+          unzip -oq Async_FedFCA_Final.zip -x ".github/*"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y mininet openvswitch-switch iproute2
+          sudo systemctl start openvswitch-switch
+          sudo modprobe sch_netem || true
+          pip install -r async_fedfca_e01_e20/requirements.txt mininet==2.3.0.dev6
+          bash ci/preflight.sh mininet
+      - run: bash ci/mininet_run.sh
