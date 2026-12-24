@@ -9,6 +9,16 @@ The framework aims to improve computational efficiency, scalability, and respons
 
 This repository provides the source code, experimental protocols, distributed execution environments, evaluation scripts, and visualization tools for a reproducible comparative benchmark.
 
+## 🏗️ Framework Architecture
+
+<p align="center">
+  <img src="proposed archi.png" alt="Async-FedFCA Architecture" width="900">
+</p>
+
+<p align="center">
+  <em>Figure 1. Overview of the Async-FedFCA framework.</em>
+</p>
+
 ---
 
 ## 🎯 Research Objectives
