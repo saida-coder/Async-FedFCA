@@ -23,10 +23,15 @@ def verify_tcp(folder,mode,count):
 if a.mode=='docker':
     assert verify_tcp(root/'system','docker-compose',300)==900
     assert verify_tcp(root/'network','docker-compose',108)==324
-    q=pd.read_csv(root/'quality'/'quality.csv')
-    assert len(q)==3000 and q.epsilon_parameter.eq(0.2).sum()==1500
+    q=pd.read_csv(root/'quality'/'quality.csv');t=pd.read_csv(root/'quality'/'support_thresholds.csv')
+    assert len(q)==3600 and q.epsilon_parameter.eq(0.2).sum()==1800
     assert set(q.epsilon_parameter)=={0.2,0.5,1.0,2.0,4.0,8.0}
+    assert set(q.method)==methods|{'fedfpm_notebook','fedfim_notebook','feddp_fpm_reference'}
+    assert len(t)==18000 and set(t.minimum_support)=={.1,.2,.3,.4,.5}
+    key=['dataset','partition','providers','seed','epsilon_parameter','method']
+    assert not t.duplicated(key+['minimum_support']).any()
     assert ((q.rmse**2-q.mse).abs()<1e-10).all()
+    assert q.loc[q.rule_both_empty.eq(1),'rule_f1'].isna().all()
     for i in range(1,21):
         for suffix in ('.png','.pdf','_values.csv'):
             f=root/'figures'/f'E{i:02d}{suffix}'
