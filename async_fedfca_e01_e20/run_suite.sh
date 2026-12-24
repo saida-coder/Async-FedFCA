@@ -10,3 +10,4 @@ python benchmark_pair.py --mode "$mode" --max-rows "$rows" --network --out "$out
 python convergence.py --system "$out/system"
 python plot_all.py --root "$out"
 python result_index.py --root "$out"
+python plot_support_sensitivity.py --root "$out"
