@@ -1,0 +1,25 @@
+name: async-fedfca-evaluation
+x-worker: &worker
+  build: .
+  image: async-fedfca-evaluation:local
+  command: ["sh","worker_entrypoint.sh"]
+  cpus: 1.0
+  mem_limit: 1g
+  init: true
+services:
+  worker0: *worker
+  worker1: *worker
+  worker2: *worker
+  worker3: *worker
+  benchmark:
+    build: .
+    image: async-fedfca-evaluation:local
+    cpus: 1.0
+    mem_limit: 2g
+    init: true
+    depends_on: [worker0, worker1, worker2, worker3]
+    volumes:
+      - ./docker_results:/app/docker_results
+    environment:
+      MAX_ROWS: "${MAX_ROWS:-512}"
+    command: ["bash", "run_suite.sh", "docker-compose", "docker_results"]

@@ -1,0 +1,13 @@
+x-impairment: &impairment
+  cap_add: [NET_ADMIN]
+  environment:
+    NETEM_ENABLE: "1"
+    NETEM_DELAY_MS: "${NETEM_DELAY_MS:-20}"
+    NETEM_LOSS_PCT: "${NETEM_LOSS_PCT:-1}"
+services:
+  worker0: *impairment
+  worker1: *impairment
+  worker2: *impairment
+  worker3: *impairment
+  benchmark:
+    command: ["python","benchmark_pair.py","--mode","docker-compose","--network","--out","docker_results/netem"]

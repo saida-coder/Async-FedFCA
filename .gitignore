@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+artifacts/
+docker_results/
+infra_execution/jars/
+infra_execution/python/
+infra_execution/broker/data/
+infra_execution/broker/server_run.properties
+infra_execution/logs/
+infra_execution/results/
+async_fedfca_e01_e20/results*/

@@ -1,0 +1,10 @@
+**/__pycache__
+**/*.pyc
+results
+results_run
+paired_native_prior
+docker_results
+smoke_*
+*.log
+*.zip
+supplemental
